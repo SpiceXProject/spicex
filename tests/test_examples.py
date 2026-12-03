@@ -208,3 +208,13 @@ def test_charged_line_pulser():
     # rise-time effect), and it takes nearly all the stored energy
     assert abs(results["r_opt"] - 5.0) < 0.02
     assert results["e_opt"] > 0.99 * results["stored"]
+
+
+def test_external_port():
+    # A capacitor as an external model matches a spicex capacitor exactly, and
+    # the analytic RC charging curve to backward Euler's accuracy
+    _, v_ext, v_ref, v_analytic = run_example_main(
+        "examples/external_port/external_port.py"
+    )
+    assert jnp.allclose(v_ext, v_ref, rtol=1e-10, atol=1e-12)
+    assert jnp.allclose(v_ext, v_analytic, atol=5e-3)

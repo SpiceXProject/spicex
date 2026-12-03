@@ -587,3 +587,76 @@ def test_transmission_line_impedance_is_differentiable():
     assert float(jax.grad(first_pulse_energy)(z0)) == pytest.approx(
         d_analytic, rel=1e-6
     )
+
+
+def test_external_port_node_out_of_range():
+    c = Circuit(2)
+    c.add_resistor(0, 1, 1.0)
+    c.add_external_port(0, 7)
+    with pytest.raises(ValueError, match="out of range"):
+        c.solve()
+
+
+def test_external_port_self_loop():
+    c = Circuit(2)
+    c.add_resistor(0, 1, 1.0)
+    c.add_external_port(1, 1)
+    with pytest.raises(ValueError, match="self-loop"):
+        c.solve()
+
+
+def test_external_port_floating_node():
+    # The port is open in DC, so a node reached only through it floats
+    c = Circuit(3)
+    c.add_resistor(0, 1, 1.0)
+    c.add_external_port(0, 2)
+    with pytest.raises(ValueError, match="Floating"):
+        c.solve()
+
+
+def test_external_port_requires_values_and_is_not_driven_by_solve_transient():
+    c = Circuit(2)
+    c.add_resistor(0, 1, 1.0)
+    c.add_external_port(0, 1)
+    with pytest.raises(ValueError, match="ext_values"):
+        c.transient_step(jnp.zeros(2), jnp.zeros(0), 1e-3)
+    with pytest.raises(ValueError, match="external ports"):
+        c.solve_transient(t_end=1e-2, dt=1e-3)
+
+
+def test_external_port_as_thevenin_source_matches_elements():
+    # Two coupled ports V = V_th + Z I, each across a resistor to ground, against
+    # the closed-form solution of the 2x2 system
+    R1, R2 = 3.0, 5.0
+    Z = jnp.array([[2.0, 0.5], [0.5, 1.0]])
+    V_th = jnp.array([4.0, -1.0])
+    c = Circuit(3)
+    c.add_resistor(1, 0, R1)
+    c.add_resistor(2, 0, R2)
+    c.add_external_port(0, 1)
+    c.add_external_port(0, 2)
+    v, _, _, _, i_ext = c.transient_step(
+        jnp.zeros(3), jnp.zeros(0), 1e-3, ext_values=(Z, V_th)
+    )
+    # The port current leaves node_pos into the model, so it comes from the
+    # resistor: V = -R I, and V = V_th + Z I gives (Z + diag(R)) I = -V_th
+    i_exact = jnp.linalg.solve(Z + jnp.diag(jnp.array([R1, R2])), -V_th)
+    assert jnp.allclose(i_ext, i_exact, rtol=1e-12)
+    assert jnp.allclose(v[1:], V_th + Z @ i_exact, rtol=1e-12)
+
+
+def test_external_port_is_differentiable():
+    # d(port current)/d(V_th) through a resistor: I = -V_th / (R + Z)
+    def current(v_th):
+        c = Circuit(2)
+        c.add_resistor(1, 0, 2.0)
+        c.add_external_port(0, 1)
+        out = c.transient_step(
+            jnp.zeros(2),
+            jnp.zeros(0),
+            1e-3,
+            ext_values=(jnp.array([[3.0]]), v_th[None]),
+        )
+        return out[4][0]
+
+    assert jnp.isclose(jax.grad(current)(1.0), -1.0 / 5.0, rtol=1e-12)

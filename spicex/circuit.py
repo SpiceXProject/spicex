@@ -22,6 +22,9 @@ Inductors are modelled as ideal short circuits in DC (zero voltage drop).
 Capacitors are modelled as open circuits in DC (zero current).
 Transmission lines are modelled as ideal 1:1 two-ports in DC (equal port
 voltages, opposite port currents).
+
+External ports connect the circuit to another model (e.g. a field solver) that
+is stepped alongside it. They are open circuits in DC and AC analysis.
 """
 
 import math
@@ -104,6 +107,8 @@ class Circuit:
         self._switches: list[tuple] = []
         # (port1_pos, port1_neg, port2_pos, port2_neg, impedance, delay)
         self._tlines: list[tuple] = []
+        # (node_neg, node_pos)
+        self._ext_ports: list[tuple] = []
 
     def add_resistor(self, node_a: int, node_b: int, resistance: float) -> None:
         """Add a resistor between node_a and node_b."""
@@ -245,6 +250,34 @@ class Circuit:
             (port1_pos, port1_neg, port2_pos, port2_neg, impedance, delay)
         )
 
+    def add_external_port(self, node_neg: int, node_pos: int) -> int:
+        """
+        Add a port to an external model that is stepped together with the circuit.
+
+        Returns the port's index. In each transient_step() the external model
+        states its ports, all together, as a linear relation
+
+            V = V_th + Z I,
+
+        where V[k] = V(node_pos) - V(node_neg) of port k and I[k] is the
+        current that leaves node_pos into the external model (and returns
+        into node_neg). Z is an n_ports x n_ports matrix that may couple the
+        ports; V_th is the port voltage the model would reach with no current
+        this step. Pass both with the `ext_values` argument of
+        transient_step(). This is the form one implicit step of a linear model
+        takes (e.g. a Maxwell solver's ports), so the circuit and the model are
+        solved together, exactly, without iteration. Z must be invertible: the
+        port is stamped as its Norton equivalent, a conductance matrix
+        Y = Z^-1 with current sources Y V_th.
+
+        Z and V_th may be traced JAX values, so gradients flow through the
+        coupling. External ports are open circuits in solve() and solve_ac(),
+        and solve_transient() cannot drive them (step the circuit with
+        transient_step() instead).
+        """
+        self._ext_ports.append((node_neg, node_pos))
+        return len(self._ext_ports) - 1
+
     def _validate(self, include_capacitors_in_graph: bool = False) -> None:
         all_elements = [
             ("Resistor", self._resistors),
@@ -254,6 +287,7 @@ class Circuit:
             ("Capacitor", self._capacitors),
             ("Variable inductor", self._var_inductors),
             ("Switch", self._switches),
+            ("External port", self._ext_ports),
         ]
         # Each transmission line port is checked like a two-terminal element
         for p1p, p1n, p2p, p2n, *_ in self._tlines:
@@ -288,8 +322,11 @@ class Circuit:
         )
         for p1p, p1n, p2p, p2n, *_ in self._tlines:
             conduction_elements = conduction_elements + [(p1p, p1n), (p2p, p2n)]
+        # External ports conduct only when stepped, like capacitors in transient.
         if include_capacitors_in_graph:
-            conduction_elements = conduction_elements + self._capacitors
+            conduction_elements = (
+                conduction_elements + self._capacitors + self._ext_ports
+            )
         for node_a, node_b, *_ in conduction_elements:
             adjacency[node_a].add(node_b)
             adjacency[node_b].add(node_a)
@@ -590,6 +627,7 @@ class Circuit:
         var_ind_values_prev=None,
         t=None,
         tline_hist=None,
+        ext_values=None,
     ) -> tuple:
         """
         Advance the circuit by a single backward Euler timestep.
@@ -630,6 +668,12 @@ class Circuit:
                          tline_history_init(v0, dt) and, after each step,
                          advance it with tline_history_update().
 
+            ext_values:  (Z, V_th) for the external ports, required if the
+                         circuit has any: Z of shape (n_ports, n_ports) and
+                         V_th of shape (n_ports,), the relation
+                         V = V_th + Z I the external model states for the end
+                         of this step (see add_external_port()).
+
         Variable inductors use a flux-conserving companion model. Backward
         Euler applied to V = d(L i)/dt gives
 
@@ -647,6 +691,10 @@ class Circuit:
                         currents (fixed inductors first).
 
             i_cap:      shape (n_capacitor,), capacitor currents.
+
+            i_ext:      only returned when the circuit has external ports:
+                        shape (n_ports,), the current leaving each port's
+                        node_pos into the external model.
         """
         n = self.n_nodes - 1
         m_v = len(self._vsources)
@@ -659,6 +707,11 @@ class Circuit:
             raise ValueError(
                 "transient_step() needs tline_hist when the circuit has transmission "
                 "lines (see tline_history_init and tline_history_update)"
+            )
+        if self._ext_ports and ext_values is None:
+            raise ValueError(
+                "transient_step() needs ext_values=(Z, V_th) when the circuit has "
+                "external ports"
             )
 
         # Inductor list (node_a, node_b, L at end of step, history-current
@@ -717,6 +770,22 @@ class Circuit:
                 G = _stamp_conductance(G, p2p, p2n, 1.0 / z0)
                 z = _stamp_current(z, p1n, p1p, I_h1)
                 z = _stamp_current(z, p2n, p2p, I_h2)
+
+        # External ports as their Norton equivalent: the current leaving node_pos
+        # of port p is sum_q Y[p, q] (V_q - V_th[q]), Y = Z^-1.
+        if self._ext_ports:
+            Z_ext, V_th = ext_values
+            Y_ext = jnp.linalg.inv(jnp.atleast_2d(jnp.asarray(Z_ext)))
+            I_norton = Y_ext @ jnp.atleast_1d(jnp.asarray(V_th))
+            for p, (neg_p, pos_p) in enumerate(self._ext_ports):
+                z = _stamp_current(z, neg_p, pos_p, I_norton[p])
+                for q, (neg_q, pos_q) in enumerate(self._ext_ports):
+                    for row, s_row in ((pos_p, 1.0), (neg_p, -1.0)):
+                        for col, s_col in ((pos_q, 1.0), (neg_q, -1.0)):
+                            if row != 0 and col != 0:
+                                G = G.at[row - 1, col - 1].add(
+                                    s_row * s_col * Y_ext[p, q]
+                                )
 
         # Capacitor companions: G_eq = C/dt, history current from node_b to node_a.
         # i_cap = G_eq*(V_a - V_b) - I_eq  (≈ C*dV/dt)
@@ -780,6 +849,10 @@ class Circuit:
                 (C_val / dt) * (v_all[node_a] - v_all[node_b]) - I_eq_caps[k]
             )
 
+        if self._ext_ports:
+            V_ext = jnp.stack([v_all[pos] - v_all[neg] for neg, pos in self._ext_ports])
+            i_ext = Y_ext @ (V_ext - jnp.atleast_1d(jnp.asarray(V_th)))
+            return v_all, i_vsrc, i_L_new, i_cap, i_ext
         return v_all, i_vsrc, i_L_new, i_cap
 
     def solve_transient(
@@ -862,6 +935,11 @@ class Circuit:
                          length n_steps.
         """
         self._validate(include_capacitors_in_graph=True)
+        if self._ext_ports:
+            raise ValueError(
+                "solve_transient() cannot drive external ports; step the circuit "
+                "with transient_step(..., ext_values=(Z, V_th)) instead"
+            )
 
         n_steps = round(t_end / dt)
         m_l = len(self._inductors) + len(self._var_inductors)
